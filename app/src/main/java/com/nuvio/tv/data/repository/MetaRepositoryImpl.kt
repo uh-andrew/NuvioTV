@@ -394,7 +394,7 @@ class MetaRepositoryImpl @Inject constructor(
                         attempted++
                         try {
                             // A hanging addon must not hold up the ones behind it; the last one has nobody behind it.
-                            val response = if (index < prioritizedCandidates.lastIndex) {
+                            val response = if (index < prioritizedCandidates.size - 1) {
                                 withTimeoutOrNull(META_NEXT_ADDON_TIMEOUT_MS) { api.getMeta(url) }
                             } else {
                                 api.getMeta(url)
