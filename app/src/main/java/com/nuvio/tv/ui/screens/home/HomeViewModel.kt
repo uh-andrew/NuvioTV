@@ -124,10 +124,6 @@ class HomeViewModel @Inject constructor(
         private const val MAX_CATALOG_LOAD_PER_ADDON = 4
         internal const val CATALOG_FIRST_ATTEMPT_TIMEOUT_MS = 15_000L
 
-        /** New rows wait until the focus has rested on a row this long, but never longer than the maximum. */
-        private const val ROW_MOVE_REST_MS = 300L
-        private const val ROW_MOVE_MAX_HOLD_MS = 2_000L
-
         /** How long a home catalog is left alone before a return to Home re-requests it. */
         private const val HOME_CATALOG_REFRESH_TTL_MS = 15L * 60L * 1000L
         internal const val EXTERNAL_META_PREFETCH_FOCUS_DEBOUNCE_MS = 220L
@@ -1144,11 +1140,9 @@ class HomeViewModel @Inject constructor(
      */
     @Volatile
     internal var liveFocusedRowKey: String? = null
-    private var lastRowMoveMs = Long.MIN_VALUE / 2
 
     /** Called by the Home content when the focused row changes. */
     fun setLiveFocusedRowKey(rowKey: String?) {
-        if (rowKey != liveFocusedRowKey) lastRowMoveMs = catalogUpdateClockMs()
         liveFocusedRowKey = rowKey
         onFocusedRowChangedForMdbBatch(rowKey)
     }
@@ -1262,13 +1256,6 @@ class HomeViewModel @Inject constructor(
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             if (debounceMs > 0L) {
                 delay(debounceMs)
-            }
-            // Publishing rows mid-scroll drops frames, so wait for the focus to rest.
-            val holdUntilMs = catalogUpdateClockMs() + ROW_MOVE_MAX_HOLD_MS
-            while (debounceMs > 0L && hasRenderedFirstCatalog && !isFirstCatalogRender &&
-                catalogUpdateClockMs() < minOf(lastRowMoveMs + ROW_MOVE_REST_MS, holdUntilMs)
-            ) {
-                delay(50L)
             }
             if (hasRenderableCatalogRows()) {
                 hasRenderedFirstCatalog = true
