@@ -69,6 +69,7 @@ class MetaRepositoryImpl @Inject constructor(
          * [getMeta] checks its cache first, so a hit never waits.
          */
         private const val INSTALLED_ADDONS_WAIT_MS = 750L
+        private const val META_NEXT_ADDON_TIMEOUT_MS = 8_000L
     }
 
     /**
@@ -373,7 +374,8 @@ class MetaRepositoryImpl @Inject constructor(
                     var metaWithoutEpisodes: CachedMeta? = null
                     val addonsWithoutEpisodes = mutableSetOf<String>()
 
-                    for ((addon, candidateType) in prioritizedCandidates) {
+                    for ((index, candidate) in prioritizedCandidates.withIndex()) {
+                        val (addon, candidateType) = candidate
                         if (normalizedAddonKey(addon.baseUrl) in addonsWithoutEpisodes) continue
                         // If this candidate is the same addon that provided the catalog
                         // data for this item, the item already carries its meta —
@@ -391,7 +393,22 @@ class MetaRepositoryImpl @Inject constructor(
                         loopAddonNames += addon.displayName
                         attempted++
                         try {
-                            val response = api.getMeta(url)
+                            // A hanging addon must not hold up the ones behind it; the last one has nobody behind it.
+                            val response = if (index < prioritizedCandidates.lastIndex) {
+                                withTimeoutOrNull(META_NEXT_ADDON_TIMEOUT_MS) { api.getMeta(url) }
+                            } else {
+                                api.getMeta(url)
+                            }
+                            if (response == null) {
+                                Log.d(TAG, "Meta fetch timed out, trying next addon addonId=${addon.id} type=$candidateType id=$id")
+                                loopFailures += MetaAttemptFailure(
+                                    addonName = addon.displayName,
+                                    kind = MetaFailureKind.REQUEST_FAILED,
+                                    detail = context.getString(R.string.network_error_unknown)
+                                )
+                                allMissing = false
+                                continue
+                            }
                             if (response.isSuccessful) {
                                 val metaDto = response.body()?.meta
                                 if (metaDto != null) {

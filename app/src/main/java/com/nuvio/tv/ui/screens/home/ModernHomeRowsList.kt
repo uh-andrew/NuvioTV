@@ -178,8 +178,8 @@ internal fun ModernHomeRowsList(
         landscapeCatalogCardWidth,
         landscapeCatalogCardHeight
     ) {
-        val prefetchAheadRows = 1
-        val prefetchItemsPerRow = 1
+        val prefetchAheadRows = 2
+        val prefetchItemsPerRow = 7
         snapshotFlow {
             verticalRowListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
         }
@@ -236,7 +236,8 @@ internal fun ModernHomeRowsList(
             // Only fires when visible indices stabilize for 240ms.
             delay(240)
             val rows = latestCarouselRowsForLazy.value
-            for (idx in firstVisible.coerceAtLeast(0)..(lastVisible + prefetchAheadForLazy)) {
+            // Reversed so the topmost visible row is requested last and gets the highest load priority.
+            for (idx in (lastVisible + prefetchAheadForLazy) downTo firstVisible.coerceAtLeast(0)) {
                 val row = rows.list.getOrNull(idx) ?: continue
                 if (row.isLoading && row.items.list.firstOrNull()?.imageUrl.isPlaceholder()) {
                     val legacyKey = catalogRowLegacyKey(

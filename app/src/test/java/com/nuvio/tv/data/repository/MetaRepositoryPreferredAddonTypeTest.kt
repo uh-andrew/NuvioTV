@@ -138,6 +138,19 @@ class MetaRepositoryPreferredAddonTypeTest {
         assertTrue("warm hit took ${elapsedMs}ms, so it waited on the addon list", elapsedMs < 300L)
     }
 
+    @Test
+    fun `a hanging addon does not block the next one`() = runTest {
+        val api = apiReturningMeta()
+        coEvery { api.getMeta(match { it.startsWith(baseUrl) }) } coAnswers { awaitCancellation() }
+        val second = addon(metaTypes = listOf("series"), baseUrl = "https://second.example").copy(id = "second.addon")
+        val repository = newRepository(api, addon(metaTypes = listOf("series")), second)
+
+        repository.getMetaFromAllAddons("series", contentId).last()
+
+        assertNotNull(repository.getCachedMeta("series", contentId))
+        coVerify(exactly = 2) { api.getMeta(any()) }
+    }
+
     private fun addon(
         metaTypes: List<String>,
         baseUrl: String = this.baseUrl,

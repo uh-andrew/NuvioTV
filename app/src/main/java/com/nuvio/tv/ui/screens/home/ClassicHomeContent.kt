@@ -455,7 +455,8 @@ fun ClassicHomeContent(
             val heroOffset = if (uiState.heroSectionEnabled && uiState.heroItems.isNotEmpty()) 1 else 0
             val cwOffset = if (uiState.continueWatchingEnabled && uiState.continueWatchingItems.isNotEmpty()) 1 else 0
             val rowsOffset = heroOffset + cwOffset
-            for (idx in firstVisible.coerceAtLeast(0)..(lastVisible + prefetchAhead)) {
+            // Reversed so the topmost visible row is requested last and gets the highest load priority.
+            for (idx in (lastVisible + prefetchAhead) downTo firstVisible.coerceAtLeast(0)) {
                 val rowIdx = idx - rowsOffset
                 val row = rows.getOrNull(rowIdx) ?: continue
                 if (row is HomeRow.Catalog && row.row.isLoading &&

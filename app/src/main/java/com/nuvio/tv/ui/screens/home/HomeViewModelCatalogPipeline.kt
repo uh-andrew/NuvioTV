@@ -36,7 +36,7 @@ import kotlinx.coroutines.flow.update
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import com.nuvio.tv.core.util.filterReleasedItems
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -511,7 +511,8 @@ internal fun HomeViewModel.loadCatalogPipeline(
     requestedByUser: Boolean = false,
     forceReplace: Boolean = false,
     bypassPrefetch: Boolean = false,
-    isHeroOnly: Boolean = false
+    isHeroOnly: Boolean = false,
+    prioritize: Boolean = false
 ) {
     val startedProfileId = profileManager.activeProfileId.value
     val key = catalogKey(
@@ -528,116 +529,127 @@ internal fun HomeViewModel.loadCatalogPipeline(
             }
         }
         try {
-            catalogLoadSemaphore.withPermit {
-                if (generation != catalogLoadGeneration) return@withPermit
-                val supportsSkip = catalog.supportsExtra("skip")
-                val skipStep = catalog.skipStep()
-                Log.d(
-                    HomeViewModel.TAG,
-                    "Loading home catalog addonId=${addon.id} addonName=${addon.name} type=${catalog.apiType} catalogId=${catalog.id} catalogName=${catalog.name} supportsSkip=$supportsSkip skipStep=$skipStep"
-                )
-                catalogRepository.getCatalog(
-                    addonBaseUrl = addon.baseUrl,
-                    addonId = addon.id,
-                    addonName = addon.displayName,
-                    catalogId = catalog.id,
-                    catalogName = catalog.name,
-                    type = catalog.apiType,
-                    skip = 0,
-                    skipStep = skipStep,
-                    extraArgs = catalog.requiredExtraDefaults(),
-                    supportsSkip = supportsSkip,
-                    bypassPrefetch = bypassPrefetch || isRefresh
-                ).collect { result ->
-                    if (generation != catalogLoadGeneration) return@collect
-                    when (result) {
-                        is NetworkResult.Success -> {
-                            val previousRow = if (isRefresh) readCatalogRow(key) else null
-                            if (!isRefresh || !mergeRefreshedCatalogRow(key, result.data, requestedByUser, forceReplace)) {
-                                replaceCatalogRow(key, result.data)
-                            }
-                            val rowChanged = !isRefresh || readCatalogRow(key) !== previousRow
-                            if (rowChanged) {
-                                // Trigger MDBList batch for newly loaded catalog data.
-                                onCatalogRowItemsChanged(key)
-                            }
-                            // Remove placeholder descriptor now that real data is available
-                            synchronized(catalogStateLock) {
-                                placeholderDescriptors.removeAll { it.catalogKey == key }
-                            }
-                            if (!hasCountedCompletion) {
-                                pendingCatalogLoads = (pendingCatalogLoads - 1).coerceAtLeast(0)
-                                hasCountedCompletion = true
-                            }
-                            Log.d(
-                                HomeViewModel.TAG,
-                                "Home catalog loaded addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${result.data.items.size} pending=$pendingCatalogLoads"
-                            )
-                            val wasHolding = startupFlushHold
-                            if (pendingCatalogLoads == 0) {
-                                catalogsLoadInProgress = false
-                                startupFlushHold = false
-                                startupFlushDeadlineJob?.cancel()
-                                startupFlushDeadlineJob = null
-                                startupFirstSuccessFlushJob?.cancel()
-                                startupFirstSuccessFlushJob = null
-                            }
-                            if (isRefresh && !rowChanged && !wasHolding) {
-                                return@collect
-                            }
-                            // Batch updates: flush immediately when all eager catalogs
-                            // finish, hold until a bounded window after the first non-empty
-                            // success during cold start, and schedule throttled progressive
-                            // updates once the hold is inactive.
-                            if (pendingCatalogLoads == 0) {
-                                scheduleUpdateCatalogRows()
-                            } else if (startupFlushHold) {
-                                if (result.data.items.isNotEmpty() && startupFirstSuccessFlushJob == null) {
-                                    startupFirstSuccessFlushJob = viewModelScope.launch {
-                                        delay(HomeViewModel.STARTUP_FLUSH_FIRST_SUCCESS_WINDOW_MS)
-                                        if (generation != catalogLoadGeneration) return@launch
-                                        releaseStartupFlushHoldAndFlush(
-                                            reason = "first-success window",
-                                            fromFirstSuccessWindow = true
-                                        )
+            var retry = false
+            do {
+                val isRetry = retry
+                retry = false
+                catalogLoadGate.withPermit(key, addon.baseUrl, prioritize && !isRetry) {
+                    if (generation != catalogLoadGeneration) return@withPermit
+                    val supportsSkip = catalog.supportsExtra("skip")
+                    val skipStep = catalog.skipStep()
+                    Log.d(
+                        HomeViewModel.TAG,
+                        "Loading home catalog addonId=${addon.id} addonName=${addon.name} type=${catalog.apiType} catalogId=${catalog.id} catalogName=${catalog.name} supportsSkip=$supportsSkip skipStep=$skipStep"
+                    )
+                    val timeLimitMs = if (isRetry) Long.MAX_VALUE else HomeViewModel.CATALOG_FIRST_ATTEMPT_TIMEOUT_MS
+                    val finished = withTimeoutOrNull(timeLimitMs) {
+                        catalogRepository.getCatalog(
+                            addonBaseUrl = addon.baseUrl,
+                            addonId = addon.id,
+                            addonName = addon.displayName,
+                            catalogId = catalog.id,
+                            catalogName = catalog.name,
+                            type = catalog.apiType,
+                            skip = 0,
+                            skipStep = skipStep,
+                            extraArgs = catalog.requiredExtraDefaults(),
+                            supportsSkip = supportsSkip,
+                            bypassPrefetch = bypassPrefetch || isRefresh || isRetry
+                        ).collect { result ->
+                            if (generation != catalogLoadGeneration) return@collect
+                            when (result) {
+                                is NetworkResult.Success -> {
+                                    val previousRow = if (isRefresh) readCatalogRow(key) else null
+                                    if (!isRefresh || !mergeRefreshedCatalogRow(key, result.data, requestedByUser, forceReplace)) {
+                                        replaceCatalogRow(key, result.data)
+                                    }
+                                    val rowChanged = !isRefresh || readCatalogRow(key) !== previousRow
+                                    if (rowChanged) {
+                                        // Trigger MDBList batch for newly loaded catalog data.
+                                        onCatalogRowItemsChanged(key)
+                                    }
+                                    // Remove placeholder descriptor now that real data is available
+                                    synchronized(catalogStateLock) {
+                                        placeholderDescriptors.removeAll { it.catalogKey == key }
+                                    }
+                                    if (!hasCountedCompletion) {
+                                        pendingCatalogLoads = (pendingCatalogLoads - 1).coerceAtLeast(0)
+                                        hasCountedCompletion = true
+                                    }
+                                    Log.d(
+                                        HomeViewModel.TAG,
+                                        "Home catalog loaded addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${result.data.items.size} pending=$pendingCatalogLoads"
+                                    )
+                                    val wasHolding = startupFlushHold
+                                    if (pendingCatalogLoads == 0) {
+                                        catalogsLoadInProgress = false
+                                        startupFlushHold = false
+                                        startupFlushDeadlineJob?.cancel()
+                                        startupFlushDeadlineJob = null
+                                        startupFirstSuccessFlushJob?.cancel()
+                                        startupFirstSuccessFlushJob = null
+                                    }
+                                    if (isRefresh && !rowChanged && !wasHolding) {
+                                        return@collect
+                                    }
+                                    // Batch updates: flush immediately when all eager catalogs
+                                    // finish, hold until a bounded window after the first non-empty
+                                    // success during cold start, and schedule throttled progressive
+                                    // updates once the hold is inactive.
+                                    if (pendingCatalogLoads == 0) {
+                                        scheduleUpdateCatalogRows()
+                                    } else if (startupFlushHold) {
+                                        if (result.data.items.isNotEmpty() && startupFirstSuccessFlushJob == null) {
+                                            startupFirstSuccessFlushJob = viewModelScope.launch {
+                                                delay(HomeViewModel.STARTUP_FLUSH_FIRST_SUCCESS_WINDOW_MS)
+                                                if (generation != catalogLoadGeneration) return@launch
+                                                releaseStartupFlushHoldAndFlush(
+                                                    reason = "first-success window",
+                                                    fromFirstSuccessWindow = true
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        scheduleUpdateCatalogRows()
                                     }
                                 }
-                            } else {
-                                scheduleUpdateCatalogRows()
+                                is NetworkResult.Error -> {
+                                    // Remove placeholder on error so it doesn't show forever
+                                    synchronized(catalogStateLock) {
+                                        placeholderDescriptors.removeAll { it.catalogKey == key }
+                                    }
+                                    if (!hasCountedCompletion) {
+                                        pendingCatalogLoads = (pendingCatalogLoads - 1).coerceAtLeast(0)
+                                        hasCountedCompletion = true
+                                    }
+                                    Log.w(
+                                        HomeViewModel.TAG,
+                                        "Home catalog failed addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} code=${result.code} message=${result.message}"
+                                    )
+                                    if (pendingCatalogLoads == 0) {
+                                        catalogsLoadInProgress = false
+                                        startupFlushHold = false
+                                        startupFlushDeadlineJob?.cancel()
+                                        startupFlushDeadlineJob = null
+                                        startupFirstSuccessFlushJob?.cancel()
+                                        startupFirstSuccessFlushJob = null
+                                    }
+                                    // Same batching logic as success path.
+                                    if (pendingCatalogLoads == 0 || !startupFlushHold) {
+                                        scheduleUpdateCatalogRows()
+                                    }
+                                }
+                                NetworkResult.Loading -> {
+                                    /* Handled by individual row */
+                                }
                             }
-                        }
-                        is NetworkResult.Error -> {
-                            // Remove placeholder on error so it doesn't show forever
-                            synchronized(catalogStateLock) {
-                                placeholderDescriptors.removeAll { it.catalogKey == key }
-                            }
-                            if (!hasCountedCompletion) {
-                                pendingCatalogLoads = (pendingCatalogLoads - 1).coerceAtLeast(0)
-                                hasCountedCompletion = true
-                            }
-                            Log.w(
-                                HomeViewModel.TAG,
-                                "Home catalog failed addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} code=${result.code} message=${result.message}"
-                            )
-                            if (pendingCatalogLoads == 0) {
-                                catalogsLoadInProgress = false
-                                startupFlushHold = false
-                                startupFlushDeadlineJob?.cancel()
-                                startupFlushDeadlineJob = null
-                                startupFirstSuccessFlushJob?.cancel()
-                                startupFirstSuccessFlushJob = null
-                            }
-                            // Same batching logic as success path.
-                            if (pendingCatalogLoads == 0 || !startupFlushHold) {
-                                scheduleUpdateCatalogRows()
-                            }
-                        }
-                        NetworkResult.Loading -> {
-                            /* Handled by individual row */
                         }
                     }
+                    // A hanging addon gives up its slot and tries once more from the back of the queue.
+                    retry = finished == null && !hasCountedCompletion && generation == catalogLoadGeneration
+                    if (retry) Log.w(HomeViewModel.TAG, "Home catalog slow, requeued addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id}")
                 }
-            }
+            } while (retry)
         } finally {
             val reQueueLazy = synchronized(catalogStateLock) {
                 if (currentJob != null) {

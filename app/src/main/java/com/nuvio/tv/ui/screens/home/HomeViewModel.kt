@@ -64,7 +64,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Clock
 import java.util.Collections
@@ -121,7 +120,9 @@ class HomeViewModel @Inject constructor(
         private const val MAX_RECENT_PROGRESS_ITEMS = 300
         private const val MAX_NEXT_UP_LOOKUPS = 24
         private const val MAX_NEXT_UP_CONCURRENCY = 4
-        private const val MAX_CATALOG_LOAD_CONCURRENCY = 3
+        private const val MAX_CATALOG_LOAD_CONCURRENCY = 6
+        private const val MAX_CATALOG_LOAD_PER_ADDON = 4
+        internal const val CATALOG_FIRST_ATTEMPT_TIMEOUT_MS = 15_000L
 
         /** How long a home catalog is left alone before a return to Home re-requests it. */
         private const val HOME_CATALOG_REFRESH_TTL_MS = 15L * 60L * 1000L
@@ -276,7 +277,7 @@ class HomeViewModel @Inject constructor(
     internal var startupFlushHold: Boolean = false
     internal var startupFlushDeadlineJob: Job? = null
     internal var startupFirstSuccessFlushJob: Job? = null
-    internal val catalogLoadSemaphore = Semaphore(MAX_CATALOG_LOAD_CONCURRENCY)
+    internal val catalogLoadGate = CatalogLoadGate(total = MAX_CATALOG_LOAD_CONCURRENCY, perAddon = MAX_CATALOG_LOAD_PER_ADDON)
     internal var pendingCatalogLoads = 0
     internal val activeCatalogLoadJobs = mutableSetOf<Job>()
     internal var activeCatalogLoadSignature: String? = null
@@ -1291,6 +1292,8 @@ class HomeViewModel @Inject constructor(
      * Called from the UI when a placeholder catalog row becomes visible.
      */
     fun requestLazyCatalogLoad(catalogKey: String) {
+        // The row may already be queued (lazy or eager), so move it ahead of off-screen rows.
+        catalogLoadGate.promote(catalogKey)
         if (catalogKey in lazyLoadRequestedKeys) {
             return
         }
@@ -1306,7 +1309,7 @@ class HomeViewModel @Inject constructor(
         val (addon, catalog) = pair
         val generation = catalogLoadGeneration
         pendingCatalogLoads = (pendingCatalogLoads + 1)
-        loadCatalogPipeline(addon, catalog, generation)
+        loadCatalogPipeline(addon, catalog, generation, prioritize = true)
     }
 
     /**
