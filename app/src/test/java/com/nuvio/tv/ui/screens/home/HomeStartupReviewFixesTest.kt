@@ -268,6 +268,37 @@ class HomeStartupReviewFixesTest {
         }
 
     @Test
+    fun `new rows wait while the focus moves between rows, at most 2 seconds`() = runHomeTest {
+        val viewModel = newViewModel()
+        viewModel._uiState.value = HomeUiState(homeLayout = HomeLayout.MODERN, layoutPreferencesReady = true)
+        viewModel.putCatalogRow(testRow("addon1", "cat1"))
+        viewModel.hasRenderedFirstCatalog = true
+        viewModel.pendingCatalogLoads = 1
+
+        // One move, then rest: published once the focus has rested 300 ms (debounce is 200 ms).
+        viewModel.setLiveFocusedRowKey("row0")
+        viewModel.scheduleUpdateCatalogRows()
+        advanceTimeBy(290)
+        assertTrue(viewModel._uiState.value.visibleCatalogIds().isEmpty())
+        advanceTimeBy(100)
+        assertEquals(listOf("cat1"), viewModel._uiState.value.visibleCatalogIds())
+
+        // Never resting: published after the 2 s maximum anyway.
+        viewModel.putCatalogRow(testRow("addon1", "cat2"))
+        viewModel.scheduleUpdateCatalogRows()
+        repeat(20) {
+            viewModel.setLiveFocusedRowKey("row${it + 1}")
+            advanceTimeBy(100)
+        }
+        assertEquals(listOf("cat1"), viewModel._uiState.value.visibleCatalogIds())
+        repeat(4) {
+            viewModel.setLiveFocusedRowKey("row${it + 30}")
+            advanceTimeBy(100)
+        }
+        assertEquals(listOf("cat1", "cat2"), viewModel._uiState.value.visibleCatalogIds())
+    }
+
+    @Test
     fun `an unchanged refresh that ends the startup hold still publishes the held rows`() = runHomeTest {
         val row = testRow("addon1", "cat1")
         val viewModel = newViewModel(
